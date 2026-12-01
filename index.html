@@ -1,17 +1,132 @@
 <!DOCTYPE html>
 <html lang="fr">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta
-    name="description"
-    content="Twitteur, un clone de X realise en rendu 100 % client avec une API JSON."
-  />
-  <title>Twitteur | Clone de X</title>
-  <link rel="stylesheet" href="/pub/client.css" />
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Twitter Clone</title>
+    <link rel="stylesheet" href="/pub/client.css">
 </head>
 <body>
-  <div id="app"></div>
-  <script src="/pub/client.js"></script>
+    <div id="app">
+        <!-- Navigation -->
+        <header>
+            <div class="logo">
+                <h1>Twitter Clone</h1>
+            </div>
+            <nav id="navbar">
+                <!-- Les boutons seront affichés/masqués par JS -->
+                <button id="navLoginBtn" class="nav-btn">Se connecter</button>
+                <button id="navSigninBtn" class="nav-btn btn-secondary">Créer un compte</button>
+                <span id="navUsername" class="nav-text hidden"></span>
+                <button id="navHomeBtn" class="nav-btn hidden">Home</button>
+                <button id="navConversationBtn" class="nav-btn hidden">Messagerie</button>
+                <button id="navLogoutBtn" class="nav-btn hidden">Se déconnecter</button>
+                
+            </nav>
+        </header>
+
+        <!-- Zone pour les messages Flash (Succès/Erreur) globale -->
+        <div id="flashMessage" class="flash hidden"></div>
+
+        <!-- Section des formulaires (Panneaux conditionnels) -->
+        <div id="formsContainer" class="forms-container">
+            
+            <!-- Formulaire Login -->
+            <section id="loginSection" class="form-section hidden">
+                <h2>Connexion</h2>
+                <form id="loginForm">
+                    <input type="text" id="loginUsername" placeholder="Nom d'utilisateur" required>
+                    <input type="password" id="loginPassword" placeholder="Mot de passe" required>
+                    <button type="submit">Valider</button>
+                    <button type="button" class="btn-cancel" onclick="appController.hideForms()">Annuler</button>
+                </form>
+            </section>
+
+            <!-- Formulaire Signin (Création compte) -->
+            <section id="signinSection" class="form-section hidden">
+                <h2>Création de compte</h2>
+                <form id="signinForm">
+                    <input type="text" id="signinUsername" placeholder="Nouveau nom d'utilisateur" required>
+                    <input type="password" id="signinPassword" placeholder="Mot de passe" required>
+                    <input type="password" id="signinPasswordConfirmation" placeholder="Confirmer le mot de passe" required>
+                    <button type="submit" class="btn-secondary">S'inscrire</button>
+                    <button type="button" class="btn-cancel" onclick="appController.hideForms()">Annuler</button>
+                </form>
+            </section>
+
+            <!-- Formulaire Poster Message -->
+            <section id="postSection" class="form-section hidden">
+                <h2>Quoi de neuf ?</h2>
+                <form id="composeForm">
+                    <textarea id="messageText" placeholder="Écrivez votre message..." rows="3" required></textarea>
+                    <button type="submit" class="btn-primary">Publier</button>
+                    <button type="button" class="btn-cancel" onclick="appController.hideForms()">Annuler</button>
+                </form>
+            </section>
+
+            <!-- Formulaire Ajouter Conversation -->
+            <section id="addSection" class="form-section hidden">
+                <h2>Ajouter un utilisateur</h2>
+                <form id="addForm">
+                    <input type="text" id="addUser" placeholder="Nom du destinantaire" required>
+                    <button type="submit">Ajouter</button>
+                    <button type="button" class="btn-cancel" onclick="appController.hideForms()">Annuler</button>
+                </form>
+            </section>
+
+            <!-- Formulaire Poster Message Privé -->
+            <section id="privateSection" class="form-section hidden">
+                <h2>Envoyer un message</h2>
+                <form id="privateForm">
+                    <textarea id="privateText" placeholder="Écrivez votre message..." rows="3" required></textarea>
+                    <button type="submit" class="btn-primary">Envoyer</button>
+                    <button type="button" class="btn-cancel" onclick="appController.hideForms()">Annuler</button>
+                </form>
+            </section>
+
+        </div>
+
+        <!-- Fil d'actualité -->
+        <main id="feedView">
+            <div class="feed-header">
+                <button id="navPostBtn" class="nav-btn btn-primary hidden">Nouveau message</button>
+                <h2>Derniers messages</h2>
+                <button id="refreshBtn" class="btn-icon" title="Rafraîchir">🔄</button>
+            </div>
+            
+            <div id="messagesList" class="messages-list">
+                <p class="loading">Chargement des messages...</p>
+            </div>
+        </main>
+
+        <!-- Conversations -->
+        <main id="conversationView" class="hidden">
+            <div class="feed-header">
+                <button id="navAddBtn" class="nav-btn btn-primary">Add</button>
+                <h2>Conversations</h2>
+                <button id="refreshConversationBtn" class="btn-icon" title="Rafraîchir">🔄</button>
+            </div>
+            
+            <div id="conversationList" class="conversation-list">
+                <p class="loading">Chargement des conversation...</p>
+            </div>
+        </main>
+
+        <!-- Messagerie privée-->
+        <main id="privateView" class="hidden">
+            <div class="feed-header">
+                <button id="navPvmBtn" class="nav-btn btn-primary">Send message</button>
+                <h2>Messagerie</h2>
+                <button id="refreshPvmBtn" class="btn-icon" title="Rafraîchir">🔄</button>
+            </div>
+            
+            <div id="privateList" class="private-list">
+                <p class="loading">Chargement des messages...</p>
+            </div>
+        </main>
+    
+    </div>
+
+    <script src="/pub/client.js"></script>
 </body>
 </html>

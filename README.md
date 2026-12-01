@@ -1,94 +1,134 @@
-# Twitteur — Clone de X
+# Secure X Clone — réseau social sécurisé (Node.js · Express · SQLite)
 
-Projet réalisé dans le cadre du cours **Application Web et Sécurité** en M1 DataScale.
+Clone simplifié de X (Twitter) réalisé dans le cadre du cours **Applications Web et Sécurité**
+(M1 DataScale, Université Paris-Saclay, 2025).
+
+L'objectif : construire une application web complète **et** la protéger contre les attaques
+classiques du web (injection SQL, XSS, vol de mots de passe, requêtes abusives).
+
+<!-- Démo en ligne : ajouter ici l'URL Railway si l'application est déployée -->
 
 ---
 
-## Description
+## Fonctionnalités
 
-Recréer un Twitter simplifié, mais en faisant tout le rendu côté client. Le serveur ne fait qu'exposer une API JSON — il ne génère aucun HTML. Tout l'affichage est construit dans le navigateur avec l'API DOM et des appels `fetch`.
+- Création de compte, connexion et déconnexion
+- Fil public avec **scroll infini** (chargement par pages de 10 messages)
+- **Rafraîchissement automatique** du fil toutes les 5 secondes, sans rechargement de page
+- **Messagerie privée** : conversations entre deux utilisateurs
+- Rendu 100 % côté client : le serveur n'expose qu'une API JSON, l'interface est construite
+  dans le navigateur avec l'API DOM et `fetch` (sans framework)
+
+---
+
+## Sécurité
+
+- **Vol de base de données / mots de passe** : Mots de passe hachés avec **Argon2id** (algorithme recommandé par l'OWASP), jamais stockés en clair
+- **Injection SQL** : **Requêtes paramétrées** (`?`) sur toutes les requêtes SQLite
+- **Données invalides ou malveillantes** : **Validation de toutes les entrées avec Zod** (type, longueur, bornes) via un middleware unique
+- **XSS (injection de script)** : **Échappement HTML** de tout contenu utilisateur avant affichage
+- **Usurpation de session** : Identifiant de session aléatoire de **256 bits** (`crypto.randomBytes`), **expiration après 1 h**
+- **Accès non autorisé aux messages privés** : Vérification que l'utilisateur fait partie de la conversation avant toute lecture ou écriture
+- **Requêtes abusives (déni de service)** : Corps des requêtes limité à **1 ko**, pagination plafonnée à 50 messages
+- **Interception du trafic** : **HTTPS** en local (certificat TLS), HTTPS géré par la plateforme en production
+- **Requêtes depuis un autre site** : **CORS fermé par défaut**, ouverture explicite via la variable `CORS_ORIGIN`
+- **Énumération des comptes** : Message d'erreur identique pour un nom d'utilisateur inconnu ou un mauvais mot de passe
 
 ---
 
 ## Stack technique
 
-- **Backend** : Node.js + Express
-- **Base de données** : MongoDB via Mongoose (module NoSQL)
-- **Frontend** : JavaScript, pas de framework
-
----
-
-## Lancer le projet
-
-MongoDB doit tourner en local
-
-```bash
-npm install
-npm run dev     # node --watch server.js, redémarre auto à chaque modif
-```
-
-L'application est accessible sur `http://localhost:3000`.
-
----
-
-## Modules implémentés
-
-Le sujet demandait au moins 4 modules sur 7. J'en ai fait 5 :
-
-1. **Sessions** — `/login` renvoie un `sessionId` (UUID) stocké dans le localStorage à la place du mot de passe. Toutes les routes protégées vérifient ce sessionId en base.
-
-2. **Messages privés** — une vue DM permet d'envoyer des messages à un utilisateur spécifique. Ils sont stockés dans une collection séparée et visibles uniquement par l'expéditeur et le destinataire.
-
-3. **Scroll infini** — le fil public charge 15 tweets à la fois. Quand l'utilisateur arrive en bas de page (`onscroll`), les 15 suivants sont chargés automatiquement.
-
-4. **Rafraîchissement automatique** — `setInterval` toutes les 5 secondes qui récupère les derniers messages et les insère en haut du fil sans recharger la page, et sans créer de doublons.
-
-5. **MongoDB** — base NoSQL au lieu de SQL. Collections : `users`, `sessions`, `messages`, `privatemessages`, `likes`.
-
----
-
-## Fonctionnalités supplémentaires
-
-En dehors des modules demandés j'ai ajouté :
-
-- **Likes** — bouton ♥ sur chaque tweet, toggle like/unlike via `POST /like`, compteur mis à jour sans rechargement
-- **Réponses** — cliquer sur un tweet ouvre sa page avec les réponses et un formulaire pour répondre
-- **Compteur de réponses** — affiché à côté des likes (↩ N)
+- **Backend** : Node.js, Express
+- **Base de données** : SQLite
+- **Sécurité** : Argon2, Zod, CORS, HTTPS
+- **Frontend** : HTML, CSS, JavaScript natif
+- **Déploiement** : Railway
 
 ---
 
 ## Structure du projet
 
 ```
-server.js        API REST (Express)
-database.js      Schémas Mongoose + requêtes
-index.html       Page HTML minimale (juste un <div id="app">)
+server.js      API REST (Express) : routes, authentification, accès à la base
+schemas.js     Schémas de validation Zod de toutes les entrées
+index.html     Page unique qui charge le client
 pub/
-    client.js    Toute l'interface (rendu DOM, fetch, état)
-    client.css   Styles
+  client.js    Interface : rendu DOM, appels fetch, scroll infini, rafraîchissement
+  client.css   Styles
+railway.json   Configuration de déploiement
 ```
 
 ---
 
-## API du serveur
+## API
 
-| Méthode | Route | Description |
-|---------|-------|-------------|
-| `POST` | `/signin` | Créer un compte |
-| `POST` | `/login` | Se connecter, retourne un sessionId |
-| `POST` | `/logout` | Supprimer la session |
-| `GET` | `/messages` | Liste des tweets (pagination) |
-| `POST` | `/post` | Publier un tweet ou une réponse |
-| `GET` | `/tweet/:id` | Détail d'un tweet + ses réponses |
-| `POST` | `/like` | Liker / unliker un tweet |
-| `GET` | `/dm` | Mes messages privés |
-| `POST` | `/dm` | Envoyer un message privé |
-| `GET` | `/users` | Liste des utilisateurs |
+**Routes publiques**
+
+- `POST /signin` : créer un compte
+- `POST /login` : se connecter, renvoie un identifiant de session
+- `GET /messages?limit=&offset=` : lire le fil public (paginé)
+
+**Routes protégées** (en-tête `sessionid` requis)
+
+- `POST /logout` : se déconnecter
+- `POST /post` : publier un message (280 caractères max)
+- `GET /conversations` : lister ses conversations
+- `POST /conversations` : démarrer une conversation avec un utilisateur
+- `GET /messages/private?conversationId=` : lire une conversation
+- `POST /messages/private` : envoyer un message privé
 
 ---
 
-## Notes
+## Lancer le projet
 
-- Les mots de passe sont hashés avec SHA-256 + sel fixe
-- Pas de framework JS côté client, tout est fait avec `document.createElement` et `addEventListener`
-- Le sessionId est un UUID v4 généré avec `crypto.randomUUID()` côté serveur
+Prérequis : Node.js 18 ou plus récent.
+
+```bash
+npm install
+```
+
+**Option 1 — en HTTP (le plus simple)**
+
+```bash
+NODE_ENV=production npm start
+```
+
+Sous Windows (PowerShell) : `$env:NODE_ENV="production"; npm start`
+
+**Option 2 — en HTTPS local**
+
+Le serveur lit le certificat dans des dossiers situés **à côté** du projet, pour qu'il ne soit
+jamais publié par erreur :
+
+```
+../private/my-app.key
+../certs/my-app.crt
+```
+
+Pour générer un certificat auto-signé :
+
+```bash
+mkdir -p ../private ../certs
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=localhost" \
+  -keyout ../private/my-app.key -out ../certs/my-app.crt
+npm start
+```
+
+L'application est alors accessible sur `https://localhost:3000`.
+
+---
+
+## Limites connues et pistes d'amélioration
+
+- Les sessions sont stockées en mémoire : elles sont perdues au redémarrage du serveur
+  (piste : stockage en base ou Redis).
+- L'identifiant de session est conservé dans le `localStorage` ; un cookie `HttpOnly`
+  le rendrait inaccessible à un éventuel script injecté.
+- Pas encore de limitation du nombre de tentatives de connexion (piste : `express-rate-limit`).
+- Pas d'en-têtes de sécurité HTTP dédiés (piste : `helmet`, Content-Security-Policy).
+
+---
+
+## Auteur
+
+**Erkhembileg Hatanbaatar Van** — M2 DataScale, Université Paris-Saclay

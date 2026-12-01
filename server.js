@@ -1,253 +1,334 @@
 const express = require('express');
-const crypto  = require('crypto');
-const path    = require('path');
-const db      = require('./database');
+const sqlite3 = require('sqlite3').verbose();
+const cors = require('cors');
+const https = require('https');
+const path = require('path');
+const fs = require('fs');
+const argon2 = require('argon2');
+const crypto = require('crypto');
+const z = require('zod');
+const sc = require('./schemas');
+const { error } = require('console');
 
 const app = express();
-app.use(express.json());
+const PORT = process.env.PORT || 3000;
 
-// sert les fichiers statiques (client.js, client.css, etc.)
+// CORS fermé par défaut : le client est servi par le même serveur.
+// Pour autoriser une autre origine : CORS_ORIGIN=https://exemple.com
+app.use(cors({ origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : false }));
+app.use(express.json({limit: '1kb'}));
+// Limiter la taille des requêtes
+app.use(express.urlencoded({limit: '1kb',extended: true , parameterLimit: 100}))
+
+// In-memory session store
+const sessions = {};
+
+// Servir les fichiers statiques depuis pub/
 app.use('/pub', express.static(path.join(__dirname, 'pub')));
 
+// La route racine '/' sert l'application client (index.html)
 app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'index.html'));
+    res.sendFile(path.join(__dirname, 'index.html'));
 });
 
-// création de compte : on vérifie le format avant d'insérer en base
-app.post('/signin', async (req, res) => {
-  const { username, password } = req.body;
-  const name = username ? username.trim() : '';
+// Les options TLS pour HTTPS seront chargées dynamiquement uniquement en local
 
-  if (!name) {
-    return res.status(400).json({ error: 'Le nom d\'utilisateur est requis' });
-  }
-  if (!password) {
-    return res.status(400).json({ error: 'Le mot de passe est requis' });
-  }
-  if (name.length < 3) {
-    return res.status(400).json({ error: 'Le nom d\'utilisateur est trop court (minimum 3 caractères)' });
-  }
-  if (name.length > 30) {
-    return res.status(400).json({ error: 'Le nom d\'utilisateur est trop long (maximum 30 caractères)' });
-  }
-  if (/\s/.test(name)) {
-    return res.status(400).json({ error: 'Le nom d\'utilisateur ne peut pas contenir d\'espaces' });
-  }
-  if (!/^[a-zA-Z0-9_.-]+$/.test(name)) {
-    return res.status(400).json({ error: 'Le nom d\'utilisateur ne peut contenir que des lettres, chiffres, tirets et points' });
-  }
-  if (password.length < 4) {
-    return res.status(400).json({ error: 'Le mot de passe est trop court (minimum 4 caractères)' });
-  }
-
-  try {
-    await db.createUser(name, password);
-    res.json({ success: true, message: 'Compte créé avec succès' });
-  } catch (err) {
-    // code 11000 = violation de l'index unique (pseudo déjà pris)
-    if (err.code === 11000) {
-      res.status(409).json({ error: `Le nom d'utilisateur "@${name}" est déjà pris` });
+// Initialisation de la base de données SQLite en mémoire
+const db = new sqlite3.Database('./data.db', (err) => {
+    if (err) {
+        console.error('Erreur SQLite:', err.message);
+        return;
     } else {
-      console.error('POST /signin :', err);
-      res.status(500).json({ error: 'Une erreur est survenue, veuillez réessayer' });
-    }
-  }
+        console.log('Connecté à la base SQLite en mémoire.');
+        
+        db.serialize(() => { 
+            // Table utilisateurs
+            db.run(`CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL
+            )`);
+
+            // Table messages
+            db.run(`CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                date DATETIME DEFAULT CURRENT_TIMESTAMP,
+                author TEXT NOT NULL,
+                text TEXT NOT NULL
+            )`);
+
+            // Table conversations
+            db.run(`CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user1 TEXT NOT NULL,
+                user2 TEXT NOT NULL,
+                lastMessage TEXT,
+                lastMessageAt INTEGER,
+                UNIQUE(user1, user2) 
+            )`);
+
+            // Table pvMessages
+            db.run(`CREATE TABLE IF NOT EXISTS pvMessages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversationId INTEGER NOT NULL,
+                author TEXT NOT NULL,
+                text TEXT NOT NULL,
+                date DATETIME DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (conversationId) REFERENCES conversations(id)
+            )`);
+
+            console.log("Tables 'users', 'messages', 'conversations' et 'pvMessages' initialisées.");
+        });
+    }   
 });
 
-// connexion : renvoie un id de session plutôt que le mot de passe (module sessions)
-app.post('/login', async (req, res) => {
-  const { username, password } = req.body;
-  const name = username ? username.trim() : '';
+// Middleware pour gérer les sessions des utilisateurs
+const authenticate =  (req, res, next) => {
+    const sessionId = req.headers['sessionid'];
 
-  if (!name) {
-    return res.status(400).json({ error: 'Le nom d\'utilisateur est requis' });
-  }
-  if (!password) {
-    return res.status(400).json({ error: 'Le mot de passe est requis' });
-  }
-
-  try {
-    // on vérifie d'abord si le pseudo existe pour donner un message d'erreur plus précis
-    const exists = await db.getUserExists(name);
-    if (!exists) {
-      return res.status(401).json({ error: `Aucun compte trouvé avec le nom d'utilisateur "@${name}"` });
+    // Vérifie si la session existe 
+    if(!sessionId || !sessions[sessionId]){
+        return res.status(400).json({error: "Vous n'êtes pas connéctés."});
+    }
+    // Retire la session si elle est expiré 
+    const HOUR = 3600000 ;
+    if( Date.now() - sessions[sessionId].date > HOUR) {
+        delete sessions[sessionId];
+        return res.status(400).json({error: "Vôtre session à expiré."});
     }
 
-    const user = await db.getUser(name, password);
-    if (!user) {
-      return res.status(401).json({ error: 'Mot de passe incorrect' });
-    }
+    // Transmet les informations de l'utilisateur
+    req.user = sessions[sessionId];
+    next();
+}
 
-    const sessionId = crypto.randomUUID();
-    await db.createSession(sessionId, user.id);
-    res.json({ success: true, sessionId, username: user.username });
-  } catch (err) {
-    console.error('POST /login :', err);
-    res.status(500).json({ error: 'Une erreur est survenue, veuillez réessayer' });
-  }
-});
+// Gère la verification du type et de la taille des variables en entrée.
+function verifyParameters(schema, field) {
+    return (req, res, next) => {
+        const result = schema.safeParse(req[field]);
+        if (!result.success) {
+            const err = result.error.issues[0];
+            return res.status(400).json({ error : `${err.path} est ${err.message}`});            
+        } else {
+            req[field] = result.data;
+        }   
+        next();
+    };
+}
 
-// déconnexion : on supprime la session en base
-app.post('/logout', async (req, res) => {
-  try {
-    const { sessionId } = req.body;
-    if (sessionId) await db.deleteSession(sessionId);
+// --- API JSON ---
+
+app.post('/logout', authenticate, (req, res) => {
+    delete sessions[req.headers['sessionid']];
     res.json({ success: true });
-  } catch (err) {
-    console.error('POST /logout :', err);
-    res.status(500).json({ error: 'Une erreur est survenue lors de la déconnexion' });
-  }
 });
 
-// fil public avec pagination (limit + offset) et état des likes si connecté
-app.get('/messages', async (req, res) => {
-  try {
-    const limit  = Math.min(parseInt(req.query.limit)  || 20, 50);
-    const offset = Math.max(parseInt(req.query.offset) || 0,  0);
-    // sessionId optionnel : permet de savoir quels tweets l'utilisateur a déjà likés
-    let userId = null;
-    if (req.query.sessionId) {
-      const user = await db.getUserBySession(req.query.sessionId);
-      if (user) userId = user.id;
+// POST /signin : Créer un nouvel utilisateur
+app.post('/signin', verifyParameters(sc.signinSchema, 'body'), async (req, res) => {
+    // Vérification des identifiants
+    const { username, password, passwordConfirmation } = req.body;
+    if (password != passwordConfirmation) {
+        return res.status(422).json({ error: "Les mots de passe ne correspondent pas." });
     }
-    res.json(await db.getMessages(limit, offset, userId));
-  } catch (err) {
-    console.error('GET /messages :', err);
-    res.status(500).json({ error: 'Impossible de charger les messages, veuillez réessayer' });
-  }
-});
 
-// détail d'un tweet avec ses réponses (utilisé quand on clique sur un tweet)
-app.get('/tweet/:id', async (req, res) => {
-  try {
-    let userId = null;
-    if (req.query.sessionId) {
-      const user = await db.getUserBySession(req.query.sessionId);
-      if (user) userId = user.id;
+    try {
+        // Hashage du mot de passe
+        const hashedPassword = await argon2.hash(password);
+        const sql = "INSERT INTO users (username, password) VALUES (?, ?)";
+        db.run(sql, [username, hashedPassword], function(err) {
+            // Utilisateur existe déjà ou autre erreur
+            if (err) return res.status(409).json({ error: "Ce nom d'utilisateur est déjà pris ou erreur interne." });
+        
+            res.status(201).json({ success: true, id: this.lastID, username });
+        });
+    } catch (err) {
+        res.status(500).json({error: "Erreur interne"});
     }
-    const tweet = await db.getMessage(req.params.id, userId);
-    if (!tweet) return res.status(404).json({ error: 'Tweet introuvable' });
-    const replies = await db.getReplies(req.params.id, userId);
-    res.json({ tweet, replies });
-  } catch (err) {
-    console.error('GET /tweet/:id :', err);
-    res.status(500).json({ error: 'Impossible de charger le tweet' });
-  }
 });
 
-// like / unlike : si déjà liké on enlève, sinon on ajoute
-app.post('/like', async (req, res) => {
-  const { sessionId, messageId } = req.body;
-  if (!sessionId) return res.status(400).json({ error: 'Session manquante' });
-  if (!messageId) return res.status(400).json({ error: 'Message manquant' });
-  try {
-    const user = await db.getUserBySession(sessionId);
-    if (!user) return res.status(401).json({ error: 'Session expirée, veuillez vous reconnecter' });
-    const result = await db.toggleLike(user.id, messageId);
-    res.json(result);
-  } catch (err) {
-    console.error('POST /like :', err);
-    res.status(500).json({ error: 'Impossible de liker ce message' });
-  }
-});
+// POST /login : Vérifier les identifiants utilisateur
+app.post('/login', verifyParameters(sc.loginSchema, 'body'), async (req, res) => {
+    const { username, password } = req.body;
 
-// publication d'un tweet, ou d'une réponse si replyToId est fourni
-app.post('/post', async (req, res) => {
-  const { sessionId, text, replyToId } = req.body;
-
-  if (!sessionId) {
-    return res.status(400).json({ error: 'Session manquante' });
-  }
-  if (!text || !text.trim()) {
-    return res.status(400).json({ error: 'Le tweet ne peut pas être vide' });
-  }
-  if (text.trim().length > 280) {
-    return res.status(400).json({
-      error: `Le tweet est trop long (${text.trim().length}/280 caractères)`
+    // Recherche de l'utilisateur d'après ses identifiants
+    const sql = "SELECT * FROM users WHERE username = ?";
+    db.get(sql, [username], async (err, row) => {
+        if (err || !row) return res.status(401).json({ error: "Identifiants invalides." });
+        
+        try {
+            // Verification du mdp haché
+            if (await argon2.verify(row.password, password)) {
+                
+                // Création d'un identifiant de session
+                const sessionId = crypto.randomBytes(32).toString("hex");     
+                sessions[sessionId] = {
+                  username: row.username,
+                  date: Date.now()
+                };
+                res.json({ success: true, sessionId, username });
+            } else {
+                return res.status(401).json({ error: "Identifiants invalides." });
+            }
+        } catch (err) {
+            res.status(500).json({error: "Erreur interne"});
+        }
     });
-  }
-
-  try {
-    const user = await db.getUserBySession(sessionId);
-    if (!user) {
-      return res.status(401).json({ error: 'Session expirée, veuillez vous reconnecter' });
-    }
-
-    await db.createMessage(user.id, user.username, text.trim(), replyToId || null);
-    res.json({ success: true });
-  } catch (err) {
-    console.error('POST /post :', err);
-    res.status(500).json({ error: 'Impossible de publier le tweet, veuillez réessayer' });
-  }
 });
 
-// messages privés : retourne les conversations de l'utilisateur connecté
-app.get('/dm', async (req, res) => {
-  try {
-    const user = await db.getUserBySession(req.query.sessionId);
-    if (!user) {
-      return res.status(401).json({ error: 'Session expirée, veuillez vous reconnecter' });
+// GET /messages : Obtenir la liste de tous les messages (ordre chronologique)
+app.get('/messages', verifyParameters(sc.getMessageSchema, 'query'), (req, res) => {
+    const {limit, offset, loadAfterLatest} = req.query;
+    // Récupérer les messages les plus récents
+    if (loadAfterLatest) {
+        const sql = "SELECT * FROM messages WHERE date > ? ORDER BY date DESC";    
+        db.all(sql, [loadAfterLatest], (err, rows) => {
+        if (err) return res.status(500).json({ error: "Erreur interne" });         
+            res.json(rows);
+        });
+    } else { // Récupérer les premier message en partant d'un offset
+        const sql = "SELECT * FROM messages ORDER BY date DESC LIMIT ? OFFSET ? ";
+        db.all(sql, [limit,offset], (err, rows) => {
+        if (err) return res.status(500).json({ error: "Erreur interne" });
+            res.json(rows);
+        });
     }
-    res.json(await db.getPrivateMessages(user.id));
-  } catch (err) {
-    console.error('GET /dm :', err);
-    res.status(500).json({ error: 'Impossible de charger les messages privés, veuillez réessayer' });
-  }
 });
 
-// envoi d'un message privé à un autre utilisateur
-app.post('/dm', async (req, res) => {
-  const { sessionId, to, text } = req.body;
+// POST /post : Publier un nouveau message
+app.post('/post', authenticate, verifyParameters(sc.postMessageSchema, 'body'), (req, res) => {
+    const username  = req.user.username;
+    const { text } = req.body;
 
-  if (!sessionId) {
-    return res.status(400).json({ error: 'Session manquante' });
-  }
-  if (!to || !to.trim()) {
-    return res.status(400).json({ error: 'Veuillez sélectionner un destinataire' });
-  }
-  if (!text || !text.trim()) {
-    return res.status(400).json({ error: 'Le message ne peut pas être vide' });
-  }
-  if (text.trim().length > 1000) {
-    return res.status(400).json({
-      error: `Le message est trop long (${text.trim().length}/1000 caractères)`
+    // Insérer le messgae dans la base de données
+    const insertSql = "INSERT INTO messages (author, text) VALUES (?, ?)";
+    db.run(insertSql, [username, text], function(errPost) {
+        if (errPost) return res.status(500).json({ error: "Erreur interne" });
+        
+        res.status(201).json({
+            success: true,
+            id: this.lastID,
+            author: username,
+            text: text,
+            date: new Date().toISOString()
+        });
     });
-  }
-
-  try {
-    const user = await db.getUserBySession(sessionId);
-    if (!user) {
-      return res.status(401).json({ error: 'Session expirée, veuillez vous reconnecter' });
-    }
-
-    const recipient = await db.getUserByUsername(to.trim());
-    if (!recipient) {
-      return res.status(404).json({ error: `Aucun utilisateur trouvé avec le nom "@${to.trim()}"` });
-    }
-
-    if (recipient.id.toString() === user.id.toString()) {
-      return res.status(400).json({ error: 'Vous ne pouvez pas vous envoyer un message à vous-même' });
-    }
-
-    await db.createPrivateMessage(user.id, recipient.id, text.trim());
-    res.json({ success: true });
-  } catch (err) {
-    console.error('POST /dm :', err);
-    res.status(500).json({ error: 'Impossible d\'envoyer le message, veuillez réessayer' });
-  }
 });
 
-// liste des utilisateurs pour le sélecteur de destinataire dans les DM
-app.get('/users', async (req, res) => {
-  try {
-    res.json(await db.getUsers());
-  } catch (err) {
-    console.error('GET /users :', err);
-    res.status(500).json({ error: 'Impossible de charger la liste des utilisateurs' });
-  }
+// GET /conversations : Obtenir la liste de toutes les conversations pour un utilisateur
+app.get('/conversations', authenticate, (req, res) => {
+    const username = req.user.username;
+
+    // Liste de toutes les conversations auquelles un utilisateur a participé
+    const sql = "SELECT * FROM conversations WHERE user1 = ? OR user2 = ? ORDER BY lastMessageAt DESC";    
+    db.all(sql, [username,username], (err, rows) => {
+        if (err) return res.status(500).json({ error: "Erreur interne" });
+        
+        return res.json(rows);
+    });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`Serveur démarré → http://localhost:${PORT}`);
+// POST /conversations : Commencer une conversation avec un utilisateur 
+app.post('/conversations', authenticate, verifyParameters(sc.consversationSchema, 'body'), (req, res) => {
+    const username = req.user.username;
+    const { recipient } = req.body;
+
+    if (recipient === username) {
+        return res.status(400).json({ error: "Vous ne pouvez pas vous écrire à vous-même." });
+    }
+
+    // Verifier que l'utilisateur existe
+    const verifySql ="SELECT * FROM users WHERE username = ?";
+    db.get(verifySql, [recipient], (err,row) => {
+        if (err || !row) return res.status(500).json({ error: "Cet utilisateur n'éxiste pas." });
+    
+        // Respect de la contrainte d'unicité de la table conversations
+        const [user1, user2] = [username, recipient].sort();
+
+        // Insérer la nouvelle convo
+        const insertSql = `INSERT OR IGNORE INTO conversations (user1, user2, lastMessage, lastMessageAt) VALUES (?, ?, ?, ?)`;
+        db.run(insertSql, [user1, user2, null, Date.now()], (err) => {
+                if (err) return res.status(500).json({ error: "Erreur interne." });
+
+                // Renvoyer l'identifiant de la conversation'
+                const sql = `SELECT * FROM conversations WHERE user1 = ? AND user2 = ?`;
+                db.get( sql, [user1, user2], (err, conversation) => {
+                        if (err) return res.status(500).json({ error: "Erreur interne." });
+                        res.status(201).json({ 
+                            success: true,
+                            conversationId: conversation.id });
+                    }
+                );
+            }
+        );
+    });
 });
+
+// GET /messages/private : Obtenir la liste des messages pour une conversation donnée
+app.get('/messages/private', authenticate, verifyParameters(sc.getPrivateMessageSchema, 'query'), (req, res) => {
+        const username = req.user.username;
+        const { conversationId } = req.query;
+
+    if (!conversationId) {
+        return res.status(400).json({ error: "Vous n'avez pas accès à ça :-P" });
+    }
+
+    // Vérifier si l'utilisateur à participé à la conversation
+    const verifySql = `SELECT * FROM conversations WHERE id = ? AND (user1 = ? OR user2 = ?)`;
+    db.get(verifySql, [conversationId, username, username], (err, conversation) => {
+            if (err || !conversation) return res.status(403).json({ error: "Accès refusé." });
+            
+            // Si OK, on récupère les messages
+            const sql = `SELECT * FROM pvMessages WHERE conversationId = ? ORDER BY date ASC`;
+            db.all( sql, [conversationId], (err, rows) => {
+                    if (err) return res.status(500).json({ error: "Erreur interne." });
+                    res.json(rows);
+                }
+            );
+        }
+    );
+});
+
+// POST /messages/private : Envoyer un message privé
+app.post('/messages/private', authenticate, verifyParameters(sc.postPrivateMessageSchema, 'body'), (req, res) => {
+    const username = req.user.username;
+    const { conversationId, text } = req.body;
+
+    // Vérifier si l'utilisateur à participé à la conversation
+    const verifySql = `SELECT * FROM conversations WHERE id = ? AND (user1 = ? OR user2 = ?)` ;
+    db.get( verifySql, [conversationId, username, username], (err, conversation) => {
+            if (err || !conversation) return res.status(403).json({ error: "Accès refusé." });
+            
+            // Si OK on insère le message
+            const insertSql = `INSERT INTO pvMessages (conversationId, author, text, date) VALUES (?, ?, ?, ?)`;
+            db.run(insertSql, [conversationId, username, text, Date.now()], (err) => {
+                    if (err) return res.status(500).json({ error: "Erreur interne." });
+                    
+                    // Puis on met à jour la conversation 
+                    const updateSql = `UPDATE conversations SET lastMessage = ?, lastMessageAt = ? WHERE id = ?`;
+                    db.run(updateSql, [text, Date.now(), conversationId], (err) => {
+                            if (err) return res.status(500).json({ error: "Erreur interne." });
+                            res.status(201).json({ success: true });
+                        }
+                    );
+                }
+            );
+        }
+    );
+});
+
+// Lancement de l'écoute du serveur
+if (process.env.NODE_ENV === 'production' || process.env.RAILWAY_ENVIRONMENT_NAME) {
+    // Railway gère le HTTPS de son côté, on expose le serveur Express classique (HTTP)
+    app.listen(PORT, () => {
+        console.log(`Serveur démarré sur port ${PORT} (Prod/Railway)`);
+    });
+} else {
+    // En local, on charge les certificats pour utiliser HTTPS
+    const httpsOptions = {
+        key: fs.readFileSync(path.join(__dirname, '..', 'private', 'my-app.key')),
+        cert: fs.readFileSync(path.join(__dirname, '..', 'certs', 'my-app.crt')),
+    };
+    https.createServer(httpsOptions, app).listen(PORT, () => {
+        console.log(`Serveur démarré sur https://localhost:${PORT} (Local)`);
+    });
+}
